@@ -49,12 +49,23 @@ static inline void clearMemory(word_t *ptr, word_t bits)
     memzero(ptr, BIT(bits));
 }
 
-/* Cleaning memory before page table walker access */
+/* Cleaning memory before page table walker access.
+ *
+ * Page tables are read by the MMU hardware walker which operates at
+ * Point of Coherency (PoC). We must use dc civac (clean+invalidate to PoC)
+ * instead of dc cvau (clean to PoU) to ensure the zeros are visible to
+ * the MMU walker, not just to instruction fetches.
+ *
+ * Using dc cvau was incorrect because:
+ * - PoU only ensures coherency between I-cache and D-cache
+ * - MMU page table walker reads from PoC (main memory/LLC)
+ * - Stale data from previous use of the physical frame could be seen
+ */
 static inline void clearMemory_PT(word_t *ptr, word_t bits)
 {
     memzero(ptr, BIT(bits));
-    cleanCacheRange_PoU((word_t)ptr, (word_t)ptr + BIT(bits) - 1,
-                        addrFromPPtr(ptr));
+    cleanInvalidateCacheRange_RAM((word_t)ptr, (word_t)ptr + BIT(bits) - 1,
+                                  addrFromPPtr(ptr));
 }
 
 #ifdef ENABLE_SMP_SUPPORT

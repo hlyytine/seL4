@@ -710,6 +710,84 @@ static pte_t makeUserPagePTE(paddr_t paddr, vm_rights_t vm_rights, vm_attributes
     }
 }
 
+#ifdef CONFIG_DEBUG_BUILD
+/* Debug helper: walk stage-2 page table for an IPA */
+static void debug_dump_s2_pt(word_t ipa)
+{
+    word_t vttbr;
+    MRS("vttbr_el2", vttbr);
+
+    word_t vmid = vttbr >> 48;
+    word_t pt_base = vttbr & 0xFFFFFFFFFFFFUL;
+
+    printf("  S2 PT walk for IPA 0x%lx (VTTBR=0x%lx, VMID=%lu, base=0x%lx)\n",
+           ipa, vttbr, vmid, pt_base);
+
+    if (pt_base == 0) {
+        printf("  ERROR: VTTBR base is NULL!\n");
+        return;
+    }
+
+    /* For 40-bit IPA with T0SZ=24, start at L1 */
+    /* L1 index = IPA[38:30] */
+    word_t l1_idx = (ipa >> 30) & 0x1FF;
+    pte_t *l1_table = (pte_t *)ptrFromPAddr(pt_base);
+    pte_t l1_pte = l1_table[l1_idx];
+
+    printf("  L1[%lu] @ %p = 0x%lx\n", l1_idx, &l1_table[l1_idx], (word_t)l1_pte.words[0]);
+
+    if (!(l1_pte.words[0] & 0x1)) {
+        printf("  L1 entry invalid (bit 0 = 0)\n");
+        return;
+    }
+
+    if ((l1_pte.words[0] & 0x3) == 0x1) {
+        printf("  L1 is block mapping\n");
+        return;
+    }
+
+    /* L2 index = IPA[29:21] */
+    word_t l2_base = l1_pte.words[0] & 0xFFFFFFFFF000UL;
+    word_t l2_idx = (ipa >> 21) & 0x1FF;
+    pte_t *l2_table = (pte_t *)ptrFromPAddr(l2_base);
+    pte_t l2_pte = l2_table[l2_idx];
+
+    printf("  L2[%lu] @ %p = 0x%lx\n", l2_idx, &l2_table[l2_idx], (word_t)l2_pte.words[0]);
+
+    if (!(l2_pte.words[0] & 0x1)) {
+        printf("  L2 entry invalid (bit 0 = 0)\n");
+        return;
+    }
+
+    if ((l2_pte.words[0] & 0x3) == 0x1) {
+        printf("  L2 is block mapping (2MB)\n");
+        return;
+    }
+
+    /* L3 index = IPA[20:12] */
+    word_t l3_base = l2_pte.words[0] & 0xFFFFFFFFF000UL;
+    word_t l3_idx = (ipa >> 12) & 0x1FF;
+    pte_t *l3_table = (pte_t *)ptrFromPAddr(l3_base);
+    pte_t l3_pte = l3_table[l3_idx];
+
+    printf("  L3[%lu] @ %p = 0x%lx\n", l3_idx, &l3_table[l3_idx], (word_t)l3_pte.words[0]);
+
+    if ((l3_pte.words[0] & 0x3) != 0x3) {
+        printf("  L3 entry invalid (bits[1:0] != 0b11)\n");
+        return;
+    }
+
+    word_t output_addr = l3_pte.words[0] & 0xFFFFFFFFF000UL;
+    word_t s2ap = (l3_pte.words[0] >> 6) & 0x3;
+    word_t xn = (l3_pte.words[0] >> 54) & 0x1;
+
+    printf("  Output PA=0x%lx, S2AP=%lu (%s), XN=%lu\n",
+           output_addr, s2ap,
+           s2ap == 0 ? "none" : s2ap == 1 ? "R" : s2ap == 2 ? "W" : "RW",
+           xn);
+}
+#endif /* CONFIG_DEBUG_BUILD */
+
 exception_t handleVMFault(tcb_t *thread, vm_fault_type_t vm_faultType)
 {
     switch (vm_faultType) {
@@ -734,6 +812,18 @@ exception_t handleVMFault(tcb_t *thread, vm_fault_type_t vm_faultType)
 
         pc = getRestartPC(thread);
         fault = getIFSR();
+
+#ifdef CONFIG_DEBUG_BUILD
+        /* Dump stage-2 page table for instruction faults */
+        printf("\n=== Prefetch Abort Debug ===\n");
+        printf("Thread: %p, PC (IPA): 0x%lx, FSR: 0x%lx\n", thread, pc, fault);
+        printf("Registers: x0=0x%lx x1=0x%lx x2=0x%lx x30=0x%lx sp=0x%lx\n",
+               getRegister(thread, X0), getRegister(thread, X1),
+               getRegister(thread, X2), getRegister(thread, LR),
+               getRegister(thread, SP_EL0));
+        debug_dump_s2_pt(pc);
+        printf("=== End Debug ===\n\n");
+#endif
 
 #ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
         if (ARCH_NODE_STATE(armHSVCPUActive)) {
@@ -775,6 +865,13 @@ void setVMRoot(tcb_t *tcb)
     threadRoot = TCB_PTR_CTE_PTR(tcb, tcbVTable)->cap;
 
     if (!isValidNativeRoot(threadRoot)) {
+#ifdef CONFIG_DEBUG_BUILD
+        word_t capType = cap_get_capType(threadRoot);
+        bool_t isVSpace = (capType == cap_vspace_cap);
+        bool_t isMapped = isVSpace ? cap_vspace_cap_get_capVSIsMapped(threadRoot) : 0;
+        printf("setVMRoot: invalid root for tcb %p - capType=%lu isVSpace=%d isMapped=%d\n",
+               tcb, capType, (int)isVSpace, (int)isMapped);
+#endif
         setCurrentUserVSpaceRoot(ttbr_new(0, addrFromKPPtr(armKSGlobalUserVSpace)));
         return;
     }
@@ -783,6 +880,11 @@ void setVMRoot(tcb_t *tcb)
     asid = cap_vspace_cap_get_capVSMappedASID(threadRoot);
     find_ret = findVSpaceForASID(asid);
     if (unlikely(find_ret.status != EXCEPTION_NONE || find_ret.vspace_root != vspaceRoot)) {
+#ifdef CONFIG_DEBUG_BUILD
+        printf("setVMRoot: ASID lookup failed for tcb %p - asid=%u status=%lu root_match=%d\n",
+               tcb, (unsigned)asid, find_ret.status,
+               (int)(find_ret.vspace_root == vspaceRoot));
+#endif
         setCurrentUserVSpaceRoot(ttbr_new(0, addrFromKPPtr(armKSGlobalUserVSpace)));
         return;
     }
@@ -1028,7 +1130,8 @@ void unmapPageTable(asid_t asid, vptr_t vptr, pte_t *target_pt)
     /* If we found a pt then ptSlot won't be null */
     assert(ptSlot != NULL);
     *ptSlot = pte_pte_invalid_new();
-    cleanByVA_PoU((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
+    /* Use dc civac (PoC) for page table writes - MMU walker reads from PoC */
+    cleanInvalByVA((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
     invalidateTLBByASID(asid);
 }
 
@@ -1061,7 +1164,8 @@ void unmapPage(vm_page_size_t page_size, asid_t asid, vptr_t vptr, pptr_t pptr)
     }
 
     *(lu_ret.ptSlot) = pte_pte_invalid_new();
-    cleanByVA_PoU((vptr_t)lu_ret.ptSlot, pptr_to_paddr(lu_ret.ptSlot));
+    /* Use dc civac (PoC) for page table writes - MMU walker reads from PoC */
+    cleanInvalByVA((vptr_t)lu_ret.ptSlot, pptr_to_paddr(lu_ret.ptSlot));
     assert(asid < BIT(16));
     invalidateTLBByASIDVA(asid, vptr);
 }
@@ -1175,7 +1279,8 @@ static exception_t performPageTableInvocationMap(cap_t cap, cte_t *ctSlot, pte_t
 {
     ctSlot->cap = cap;
     *ptSlot = pte;
-    cleanByVA_PoU((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
+    /* Use dc civac (PoC) for page table writes - MMU walker reads from PoC */
+    cleanInvalByVA((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
 
     return EXCEPTION_NONE;
 }
@@ -1201,7 +1306,8 @@ static exception_t performPageInvocationMap(asid_t asid, cap_t cap, cte_t *ctSlo
     ctSlot->cap = cap;
     *ptSlot = pte;
 
-    cleanByVA_PoU((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
+    /* Use dc civac (PoC) for page table writes - MMU walker reads from PoC */
+    cleanInvalByVA((vptr_t)ptSlot, pptr_to_paddr(ptSlot));
     if (unlikely(tlbflush_required)) {
         assert(asid < BIT(16));
         invalidateTLBByASIDVA(asid, cap_frame_cap_get_capFMappedAddress(cap));
@@ -1858,6 +1964,7 @@ exception_t decodeARMMMUInvocation(word_t invLabel, word_t length, cptr_t cptr,
 #ifdef CONFIG_DEBUG_BUILD
 void kernelPrefetchAbort(word_t pc) VISIBLE;
 void kernelDataAbort(word_t pc) VISIBLE;
+void kernelSError(word_t pc) VISIBLE;
 
 void kernelPrefetchAbort(word_t pc)
 {
@@ -1873,6 +1980,29 @@ void kernelDataAbort(word_t pc)
     printf("Faulting instruction: 0x%"SEL4_PRIx_word"\n", pc);
     printf("FAR: 0x%"SEL4_PRIx_word" ESR (DFSR): 0x%"SEL4_PRIx_word"\n",
            getFAR(), getDFSR());
+    halt();
+}
+
+void kernelSError(word_t pc)
+{
+    word_t esr, far;
+#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+    MRS("esr_el2", esr);
+    MRS("far_el2", far);
+#else
+    MRS("esr_el1", esr);
+    MRS("far_el1", far);
+#endif
+    printf("\n\nKERNEL SERROR (Asynchronous External Abort)!\n");
+    printf("PC when SError taken: 0x%"SEL4_PRIx_word"\n", pc);
+    printf("ESR: 0x%"SEL4_PRIx_word"\n", esr);
+    printf("FAR: 0x%"SEL4_PRIx_word"\n", far);
+    printf("ESR fields:\n");
+    printf("  EC (Exception Class): 0x%lx\n", (unsigned long)(esr >> 26) & 0x3f);
+    printf("  ISS (Instruction Specific Syndrome): 0x%lx\n", (unsigned long)(esr & 0x1ffffff));
+    printf("  IDS (Implementation Defined Syndrome): %lu\n", (unsigned long)(esr >> 24) & 1);
+    printf("  AET (Asynchronous Error Type): 0x%lx\n", (unsigned long)(esr >> 10) & 0x7);
+    printf("  EA (External Abort type): %lu\n", (unsigned long)(esr >> 9) & 1);
     halt();
 }
 #endif /* CONFIG_DEBUG_BUILD */
@@ -1996,7 +2126,8 @@ exception_t benchmark_arch_map_logBuffer(word_t frame_cptr)
                              0,                         /* VMKernelOnly */
                              NORMAL_WT);
 
-    cleanByVA_PoU((vptr_t)armKSGlobalLogPTE, addrFromKPPtr(armKSGlobalLogPTE));
+    /* Use dc civac (PoC) for page table writes - MMU walker reads from PoC */
+    cleanInvalByVA((vptr_t)armKSGlobalLogPTE, addrFromKPPtr(armKSGlobalLogPTE));
     invalidateTranslationSingle(KS_LOG_PPTR);
     return EXCEPTION_NONE;
 }
