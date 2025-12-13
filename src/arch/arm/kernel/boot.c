@@ -378,6 +378,9 @@ static BOOT_CODE bool_t try_init_kernel(
     /* debug output via serial port is only available from here */
     printf("Bootstrapping kernel\n");
 
+    /* Dump memory management registers for debugging */
+    dump_mm_registers("kernel boot");
+
     /* initialise the platform */
     init_plat();
 

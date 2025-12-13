@@ -382,3 +382,59 @@ static inline paddr_t addressTranslateS1(vptr_t vaddr)
 {
     return ats1e1r(vaddr);
 }
+
+/* Debug function to dump all memory management registers */
+static inline void dump_mm_registers(const char *context)
+{
+    word_t reg;
+    word_t current_el;
+
+    /* Get current exception level */
+    MRS("CurrentEL", current_el);
+    current_el = (current_el >> 2) & 0x3;
+
+    printf("\n=== MM Register Dump (%s) EL%lu ===\n", context, current_el);
+
+#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+    /* EL2 registers (only accessible from EL2) */
+    MRS("sctlr_el2", reg);
+    printf("SCTLR_EL2:  0x%016lx\n", reg);
+
+    MRS("tcr_el2", reg);
+    printf("TCR_EL2:    0x%016lx (expected: 0x%016lx)\n", reg, (word_t)TCR_EL2_DEFAULT);
+
+    MRS("ttbr0_el2", reg);
+    printf("TTBR0_EL2:  0x%016lx\n", reg);
+
+    MRS("vttbr_el2", reg);
+    printf("VTTBR_EL2:  0x%016lx (VMID=%lu, base=0x%lx)\n",
+           reg, reg >> 48, reg & 0xFFFFFFFFFFFFUL);
+
+    MRS("vtcr_el2", reg);
+    printf("VTCR_EL2:   0x%016lx\n", reg);
+
+    MRS("hcr_el2", reg);
+    printf("HCR_EL2:    0x%016lx\n", reg);
+
+    MRS("mair_el2", reg);
+    printf("MAIR_EL2:   0x%016lx\n", reg);
+#endif
+
+    /* EL1 registers */
+    MRS("sctlr_el1", reg);
+    printf("SCTLR_EL1:  0x%016lx\n", reg);
+
+    MRS("tcr_el1", reg);
+    printf("TCR_EL1:    0x%016lx\n", reg);
+
+    MRS("ttbr0_el1", reg);
+    printf("TTBR0_EL1:  0x%016lx\n", reg);
+
+    MRS("ttbr1_el1", reg);
+    printf("TTBR1_EL1:  0x%016lx\n", reg);
+
+    MRS("mair_el1", reg);
+    printf("MAIR_EL1:   0x%016lx\n", reg);
+
+    printf("=== End MM Register Dump ===\n\n");
+}

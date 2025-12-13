@@ -144,7 +144,12 @@ BEGIN_FUNC(cur_el_serr)
 #ifdef CONFIG_AARCH64_SERROR_IGNORE
     eret
 #else
-    b       invalid_vector_entry
+    lsp_i   x19
+#ifdef CONFIG_DEBUG_BUILD
+    mrs     x0, ELR
+    bl      kernelSError
+#endif /* CONFIG_DEBUG_BUILD */
+    b       halt
 #endif
 END_FUNC(cur_el_serr)
 
@@ -233,6 +238,12 @@ BEGIN_FUNC(lower_el_serr)
 #ifdef CONFIG_AARCH64_SERROR_IGNORE
     eret
 #else
-    b       invalid_vector_entry
+    kernel_enter
+    lsp_i   x19
+#ifdef CONFIG_DEBUG_BUILD
+    mrs     x0, ELR
+    bl      kernelSError
+#endif /* CONFIG_DEBUG_BUILD */
+    b       halt
 #endif
 END_FUNC(lower_el_serr)
