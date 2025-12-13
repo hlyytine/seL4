@@ -6,6 +6,13 @@
 
 #include <arch/machine/hardware.h>
 
+/*
+ * Tegra platforms (Xavier/Orin) provide their own cache implementations
+ * because dc cisw does not work correctly on these SoCs.
+ * See: projects/tii-sel4-vm/docs/reference/tegra-cache-operations.md
+ */
+#if !defined(CONFIG_PLAT_ORIN_AGX)
+
 static inline void cleanByWSL(word_t wsl)
 {
     asm volatile("dc csw, %0" : : "r"(wsl));
@@ -106,3 +113,5 @@ void cleanInvalidate_L1D(void)
 {
     cleanInvalidate_D_by_level(0);
 }
+
+#endif /* !CONFIG_PLAT_ORINAGX */
