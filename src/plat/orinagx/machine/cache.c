@@ -5,41 +5,46 @@
  *
  * Tegra-specific cache operations using dc civac instead of dc cisw.
  *
- * The dc cisw (clean and invalidate by set/way) instruction does not work
- * correctly on NVIDIA Tegra Xavier and Orin SoCs - it invalidates cache lines
- * without properly writing data to DRAM first, causing data corruption.
+ * ARCHITECTURAL BACKGROUND:
  *
- * This implementation uses dc civac (clean and invalidate by VA to PoC) which
- * works correctly on all ARM platforms.
+ * Set/way cache operations (dc cisw, dc csw) are broken on ALL modern ARM64
+ * SoCs, not just Tegra. Linux ARM64 removed flush_cache_all() in 2015 because:
  *
- * IMPORTANT: We must flush more than just the kernel image region. During boot,
- * the elfloader loads both kernel and rootserver images, and the kernel makes
- * allocations for page tables, TCBs, etc. All of this must be flushed to RAM
- * before the rootserver starts executing.
+ *   "The documented semantics of flush_cache_all are not possible to provide
+ *    for arm64 (short of flushing the entire physical address space by VA)."
+ *    - Mark Rutland, ARM Ltd
  *
- * See: projects/tii-sel4-vm/docs/reference/tegra-cache-operations.md
+ * Why set/way operations are broken:
+ *   1. Race with CPU speculation - background behavior may hide lines
+ *   2. Not broadcast - don't affect other CPUs
+ *   3. Don't affect system caches - only respect VA-based maintenance
+ *   4. Only work with caches disabled
+ *
+ * TEGRA-SPECIFIC ISSUE:
+ *
+ * On Tegra Xavier/Orin, dc cisw additionally exhibits incorrect behavior:
+ * it invalidates cache lines without properly writing dirty data to DRAM,
+ * causing immediate data corruption.
+ *
+ * SOLUTION:
+ *
+ * This implementation uses dc civac (clean and invalidate by VA to PoC).
+ * Since we can't enumerate "all cache lines", we flush known memory regions
+ * that need to be coherent during boot.
+ *
+ * For runtime whole-cache operations (benchmark syscall), ARM64 now returns
+ * an error since these operations cannot be implemented correctly.
+ *
+ * See: projects/tii-sel4-vm/docs/reference/tegra-whole-cache-operations.md
  */
 
 #include <arch/machine/hardware.h>
 #include <machine.h>
+#include <kernel/boot.h>
 
 /* Linker symbols for kernel image boundaries */
 extern char ki_boot_end[];
 extern char ki_end[];
-
-/*
- * Size of the boot region to flush (from physBase).
- * This must cover: kernel image + rootserver image + boot allocations.
- *
- * Typical sizes (from sel4test boot output):
- *   - Kernel: ~2.5MB (0x80000000 to 0x80250fff)
- *   - Rootserver: ~4MB (0x80252000 to 0x80667fff)
- *   - Boot allocations: varies
- *
- * 32MB should be plenty for any reasonable boot configuration.
- * This results in ~500K cache line operations (32MB / 64 bytes).
- */
-#define ORIN_BOOT_REGION_SIZE (32 * 1024 * 1024)
 
 /* Clean by VA to Point of Coherency */
 static inline void dcache_clean_va(word_t va)
@@ -86,44 +91,70 @@ static void clean_invalidate_by_va_range(word_t start, word_t end)
 }
 
 /*
- * Get the virtual address of the boot region start.
+ * Calculate the boot region that needs to be flushed.
  *
- * The boot region starts at physBase() (physical) which maps to
- * physBase() + PPTR_BASE_OFFSET (virtual) in the kernel's address space.
+ * During boot, we need to flush:
+ *   - Kernel image (ki_boot to ki_end)
+ *   - Kernel page tables (armKSGlobalKernelPGD, etc.)
+ *   - Rootserver allocations (paging structures, TCB, etc.)
+ *
+ * The rootserver.paging.end marks the end of boot allocations. If it's not
+ * yet initialized, we fall back to a conservative estimate.
  */
-static inline word_t boot_region_start_va(void)
+static void get_boot_flush_region(word_t *start, word_t *end)
 {
-    return (word_t)ptrFromPAddr(physBase());
+    /* Start from physBase */
+    *start = (word_t)ptrFromPAddr(physBase());
+
+    /* Use rootserver.paging.end if available, otherwise use fallback */
+    if (rootserver.paging.end != 0) {
+        /* rootserver.paging.end is already a virtual address (pptr) */
+        *end = rootserver.paging.end;
+        /* Add margin for any other boot allocations */
+        *end += (2 * 1024 * 1024); /* 2MB margin */
+    } else {
+        /*
+         * Fallback for early boot when rootserver isn't initialized yet.
+         * Use a conservative 32MB from physBase.
+         */
+        *end = *start + (32 * 1024 * 1024);
+    }
+
+    /* Ensure we at least cover the kernel image */
+    word_t kernel_end = (word_t)ki_end;
+    if (kernel_end > *end) {
+        *end = kernel_end + (2 * 1024 * 1024); /* 2MB margin */
+    }
 }
 
 /*
  * Clean D-cache to Point of Unification.
  *
- * This is used to ensure instruction fetch coherency (e.g., after writing
- * code). On Tegra, we clean the entire boot region to ensure all loaded
- * code is visible for instruction fetch.
+ * Used to ensure instruction fetch coherency (e.g., after writing code).
+ *
+ * NOTE: This is only meaningful during boot on ARM64. The benchmark syscall
+ * now returns an error for runtime whole-cache operations.
  */
 void clean_D_PoU(void)
 {
-    word_t start = boot_region_start_va();
-    word_t end = start + ORIN_BOOT_REGION_SIZE;
+    word_t start, end;
+    get_boot_flush_region(&start, &end);
     clean_by_va_range(start, end);
 }
 
 /*
  * Clean and invalidate D-cache to Point of Coherency.
  *
- * This is used before switching page tables or when memory needs to be
- * visible to other masters (e.g., DMA). On Tegra, we clean and invalidate
- * the entire boot region to ensure all data written during boot is visible.
+ * Used before switching page tables or when memory needs to be visible to
+ * other masters (e.g., DMA).
  *
- * This is critical for rootserver startup - the rootserver image and all
- * boot allocations must be flushed to RAM before the rootserver executes.
+ * NOTE: This is only meaningful during boot on ARM64. The benchmark syscall
+ * now returns an error for runtime whole-cache operations.
  */
 void cleanInvalidate_D_PoC(void)
 {
-    word_t start = boot_region_start_va();
-    word_t end = start + ORIN_BOOT_REGION_SIZE;
+    word_t start, end;
+    get_boot_flush_region(&start, &end);
     clean_invalidate_by_va_range(start, end);
 }
 
