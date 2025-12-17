@@ -449,6 +449,9 @@ cap_t Arch_createObject(object_t t, void *regionBase, word_t userSize, bool_t de
         /** AUXUPD: "(True, ptr_retyps 1
               (Ptr (ptr_val \<acute>regionBase) :: (pte_C[vs_array_len]) ptr))" */
         /** GHOSTUPD: "(True, gs_new_pt_t VSRootPT_T (ptr_val \<acute>regionBase))" */
+        for (word_t i = 0; i < BIT(seL4_VSpaceIndexBits); i++) {
+            ((pte_t *)regionBase)[i] = pte_pte_invalid_new();
+        }
         /* Use PoC (dc civac) not PoU - MMU walker reads from PoC */
         cleanInvalidateCacheRange_RAM((word_t)regionBase,
                                       (word_t)regionBase + MASK(seL4_VSpaceBits),
@@ -471,6 +474,9 @@ cap_t Arch_createObject(object_t t, void *regionBase, word_t userSize, bool_t de
         /** AUXUPD: "(True, ptr_retyps 1
               (Ptr (ptr_val \<acute>regionBase) :: (pte_C[pt_array_len]) ptr))" */
         /** GHOSTUPD: "(True, gs_new_pt_t NormalPT_T (ptr_val \<acute>regionBase))" */
+        for (word_t i = 0; i < BIT(seL4_PageTableIndexBits); i++) {
+            ((pte_t *)regionBase)[i] = pte_pte_invalid_new();
+        }
         /* Use PoC (dc civac) not PoU - MMU walker reads from PoC */
         cleanInvalidateCacheRange_RAM((word_t)regionBase,
                                       (word_t)regionBase + MASK(seL4_PageTableBits),
